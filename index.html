@@ -2807,6 +2807,8 @@ async function loadTakes(p, rid, refresh) {
 async function saveTake(p, rid, l, tk) {
   const at = Date.now();
   const ok = await Store.set(takeKey(p, rid, l.id), { sr: tk.sr, pcm: toInt16(tk.data), mediaStart: tk.mediaStart, nudge: tk.nudge || 0, ls: l.start, le: l.end, at });
+  // ask the browser once not to clear this site's storage on its own
+  if (ok && !saveTake.asked) { saveTake.asked = true; try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch (e) { /* ignore */ } }
   if (ok) Store.set('tmeta|' + p.id + '|' + rid + '|' + l.id, { ls: l.start, le: l.end, at });
   if (!ok && !saveTake.warned) { saveTake.warned = true; toast('录音没能存进浏览器（可能是空间不够）。这次别关页面，录完直接导出。', 'warn', { ms: 9000 }); }
 }
