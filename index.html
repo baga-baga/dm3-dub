@@ -3372,8 +3372,111 @@ function shareBtn(blob, name) {
 // the task being merged: the one the leader is editing right now, otherwise the one packed into this file
 function mergeProject() { return S.mode === 'leader' && S.project ? S.project : (S.embProject || null); }
 function mergeState() {
-  if (!S.merge) S.merge = { tracks: [], video: null, bgVol: 1, master: 1, voiceDelay: 0, monitor: true };
+  if (!S.merge) S.merge = { tracks: [], video: null, bgVol: 1, master: 1, voiceDelay: 0, monitor: true, fillOn: true, fillVol: 1, noAuto: false };
   return S.merge;
+}
+
+/* ---------- the film's own sound, in two parts ---------- */
+// The page can carry the background (music and effects, voices removed) and the original voices as two
+// files. The mix keeps the background all the time and lets an original voice through wherever nobody
+// dubbed that moment: lines nobody recorded, roles nobody sent, and everything that is not a line.
+const MIXA = { state: '', bg: null, bgDelay: 0, vox: null, voxDelay: 0, got: 0, total: 0, p: null, subs: new Set() };
+function mixaNotify() { MIXA.subs.forEach(f => { try { f(); } catch (e) { console.error(e); } }); }
+function decodeAt(ab, channels, sr) {
+  const OC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const oc = new OC(channels, 1, sr);
+  return new Promise((res, rej) => { const r = oc.decodeAudioData(ab, res, rej); if (r && r.then) r.then(res, rej); });
+}
+function loadMixAssets(p) {
+  const mix = p && p.mix;
+  if (!mix || !mix.bg || !mix.vox) return Promise.resolve(null);
+  if (MIXA.state === 'done') return Promise.resolve(MIXA);
+  if (MIXA.p) return MIXA.p;
+  MIXA.state = 'loading'; MIXA.got = 0; MIXA.total = (mix.bgSize || 0) + (mix.voxSize || 0);
+  let base = 0;
+  const get = async (src, size) => {
+    const blob = await fetchWithResume(src, /^data:/.test(src) ? 0 : (size || 0), 'audio/mp4', g => { MIXA.got = base + g; mixaNotify(); });
+    base += blob.size;
+    return blob.arrayBuffer();
+  };
+  MIXA.p = (async () => {
+    const vab = await get(mix.vox, mix.voxSize);
+    MIXA.voxDelay = -mp4AudioLead(vab); // read before decoding takes the buffer
+    MIXA.vox = await decodeAt(vab, 1, 24000);
+    const bab = await get(mix.bg, mix.bgSize);
+    MIXA.bgDelay = -mp4AudioLead(bab);
+    MIXA.bg = await decodeAt(bab, 2, 44100);
+    MIXA.state = 'done'; MIXA.p = null; mixaNotify();
+    return MIXA;
+  })().catch(e => { console.error(e); MIXA.state = 'error'; MIXA.p = null; mixaNotify(); return null; });
+  mixaNotify();
+  return MIXA.p;
+}
+// Where somebody's recording sounds: the recorded lines of each file that is not muted, as the file
+// itself says; for a file without that information, wherever it is not silent.
+function dubbedWindows(M) {
+  const W = [];
+  for (const t of M.tracks) {
+    if (t.mute || !t.data.length) continue;
+    const shift = (t.delay || 0) + (M.voiceDelay || 0);
+    const meta = t.meta || {};
+    if (Array.isArray(meta.lines) && Array.isArray(meta.recorded)) {
+      const rec = new Set(meta.recorded);
+      for (const l of meta.lines) if (rec.has(l.id) && l.end > l.start) W.push([l.start + shift, l.end + shift]);
+      continue;
+    }
+    const hop = Math.round(t.sr * 0.02);
+    let on = -1, last = -1;
+    for (let i = 0, k = 0; i + hop <= t.data.length; i += hop, k++) {
+      let e = 0;
+      for (let j = i; j < i + hop; j++) e += t.data[j] * t.data[j];
+      if (e / hop > 1e-4) { if (on < 0) on = k; last = k; }
+      else if (on >= 0 && k - last > 20) { W.push([on * 0.02 + shift, (last + 1) * 0.02 + shift]); on = -1; }
+    }
+    if (on >= 0) W.push([on * 0.02 + shift, (last + 1) * 0.02 + shift]);
+  }
+  return W;
+}
+// The original voices with the dubbed moments faded out. Cached until the set of recordings changes.
+function fillTrack(M) {
+  if (!MIXA.vox) return null;
+  const W = dubbedWindows(M);
+  const key = JSON.stringify(W);
+  if (M._fill && M._fill.key === key) return M._fill;
+  const sr = MIXA.vox.sampleRate, raw = MIXA.vox.getChannelData(0);
+  const data = new Float32Array(raw);
+  const PRE = 0.12, POST = 0.15, RAMP = 0.06, d0 = MIXA.voxDelay || 0;
+  for (const [a0, b0] of W) {
+    // window times are on the picture's clock; the voices buffer starts d0 seconds off it
+    const a = a0 - PRE - d0, b = b0 + POST - d0;
+    const i0 = Math.max(0, Math.floor((a - RAMP) * sr)), i1 = Math.max(0, Math.floor(a * sr));
+    const i2 = Math.min(data.length, Math.ceil(b * sr)), i3 = Math.min(data.length, Math.ceil((b + RAMP) * sr));
+    for (let i = i0; i < i1 && i < data.length; i++) data[i] *= 1 - (i - i0) / Math.max(1, i1 - i0);
+    for (let i = i1; i < i2; i++) data[i] = 0;
+    for (let i = Math.max(i2, 0); i < i3; i++) data[i] *= (i - i2) / Math.max(1, i3 - i2);
+  }
+  M._fill = { key, data, sr, delay: d0 };
+  return M._fill;
+}
+// everything that is mixed as voices: the recordings, and the original voices where nobody dubbed
+function mixTracks(M) {
+  const out = voiceTracks(M);
+  const f = M.fillOn ? fillTrack(M) : null;
+  if (f) out.push({ data: f.data, sr: f.sr, gain: M.fillVol, delay: f.delay });
+  return out;
+}
+// lines in a recording file that no longer fit the task (exported before the lines were changed)
+function outdatedLines(t, p) {
+  const meta = t.meta || {};
+  if (!p || !Array.isArray(meta.lines) || !Array.isArray(meta.recorded) || (meta.projectId && meta.projectId !== p.id)) return 0;
+  const rec = new Set(meta.recorded);
+  let n = 0;
+  for (const ml of meta.lines) {
+    if (!rec.has(ml.id)) continue;
+    const l = lineById(p, ml.id);
+    if (!l || (t.roleId && l.role !== t.roleId) || Math.abs(l.start - ml.start) > 0.25 || Math.abs(l.end - ml.end) > 0.6) n++;
+  }
+  return n;
 }
 function mergeDuration(M, p) {
   if (M.video && M.video.duration) return M.video.duration;
@@ -3436,6 +3539,10 @@ class MixPlayer {
     // on any output device. The voices are scheduled on the audio clock against the picture.
     this.voice = ctx.createGain();
     this.voice.connect(ctx.destination);
+    // the background and the original voices, when the page carries them; not under the voices' master volume
+    this.film = ctx.createGain();
+    this.film.connect(ctx.destination);
+    this.fillBuf = null;
     const re = () => this.reschedule();
     v.addEventListener('playing', re);
     v.addEventListener('seeked', () => { if (!v.paused) re(); });
@@ -3464,13 +3571,36 @@ class MixPlayer {
       else { const skip = now - when; if (skip >= t.buf.duration) continue; s.start(now, skip); }
       this.srcs.push(s);
     }
+    const extra = [];
+    if (this.M.video && this.M.video.kind === 'auto' && MIXA.bg) extra.push({ key: 'bg', buf: MIXA.bg, delay: MIXA.bgDelay || 0 });
+    const f = fillTrack(this.M);
+    if (f) {
+      if (!this.fillBuf || this.fillBuf._src !== f.data) { this.fillBuf = ctx.createBuffer(1, f.data.length, f.sr); this.fillBuf.copyToChannel(f.data, 0); this.fillBuf._src = f.data; }
+      extra.push({ key: 'fill', buf: this.fillBuf, delay: f.delay });
+    }
+    for (const x of extra) {
+      const s = ctx.createBufferSource();
+      s.buffer = x.buf;
+      const g = ctx.createGain();
+      s.connect(g); g.connect(this.film);
+      this['_' + x.key + 'G'] = g;
+      const when = off + x.delay;
+      if (when >= now) s.start(when);
+      else { const skip = now - when; if (skip >= x.buf.duration) continue; s.start(now, skip); }
+      this.srcs.push(s);
+    }
     this.update();
   }
   stopSrcs() { this.srcs.forEach(s => { try { s.stop(); } catch (e) { /* ignore */ } }); this.srcs = []; }
   halt() { this.gen++; this.sync.stop(); this.stopSrcs(); }
   update() {
-    this.v.muted = this.M.bgVol <= 0;
-    this.v.volume = clamp(this.M.bgVol, 0, 1);
+    // 'auto': the picture comes from the original video (with its voices), so it stays silent and the
+    // background plays from the page's own file
+    const auto = this.M.video && this.M.video.kind === 'auto';
+    this.v.muted = auto || this.M.bgVol <= 0;
+    this.v.volume = auto ? 0 : clamp(this.M.bgVol, 0, 1);
+    if (this._bgG) this._bgG.gain.value = this.M.bgVol;
+    if (this._fillG) this._fillG.gain.value = this.M.fillOn ? this.M.fillVol : 0;
     this.voice.gain.value = this.M.master;
     for (const t of this.M.tracks) if (t._g) t._g.gain.value = t.mute ? 0 : t.gain;
   }
@@ -3478,6 +3608,8 @@ class MixPlayer {
     this.halt();
     this.v.pause();
     try { this.voice.disconnect(); } catch (e) { /* ignore */ }
+    try { this.film.disconnect(); } catch (e) { /* ignore */ }
+    this.fillBuf = null;
     // let go of the loaded video, otherwise every rebuilt preview keeps a decoder and its buffers alive
     this.v.removeAttribute('src');
     try { this.v.load(); } catch (e) { /* ignore */ }
@@ -3522,7 +3654,9 @@ Screens.merge = async (m) => {
       const n = exp.filter(r => have.has(r.id)).length;
       checkBox.append(h('div', { class: 'small', style: 'margin-top:12px;font-weight:700' }, '收到了 ' + n + ' / ' + exp.length + ' 个角色：'),
         h('div', { class: 'checklist' }, exp.map(r => h('span', { class: 'ck' + (have.has(r.id) ? ' ok' : ''), title: have.has(r.id) ? '' : '还没收到这个角色的录音' }, (have.has(r.id) ? '✓ ' : '还没交 · ') + r.name))));
-      if (n < exp.length) checkBox.append(h('div', { class: 'small mute' }, '没收到的角色，合成出来那几句就是没人说话。可以先合成听听效果。'));
+      if (n < exp.length) checkBox.append(h('div', { class: 'small mute' }, MIXA.vox && M.fillOn ? '没收到的角色，那几句会放原声。可以先合成听听效果。' : '没收到的角色，合成出来那几句就是没人说话。可以先合成听听效果。'));
+      const old = M.tracks.filter(t => outdatedLines(t, p) > 0);
+      if (old.length) checkBox.append(tip('warn', h('b', null, old.map(t => t.name).join('、') + ' 的文件是按改之前的台词表录的。'), h('div', null, '让 TA 打开网页，把标着「未录」「要重录」的句子录完，再导出一次发过来。现在合成的话，这几句可能和别人重复或者对不上。')));
     }
     const ids = new Set(M.tracks.map(t => t.meta && t.meta.projectId).filter(Boolean));
     if (p && M.tracks.some(t => t.meta && t.meta.projectId && t.meta.projectId !== p.id)) checkBox.append(tip('warn', '有的文件不是这个任务的（看下面标了 ⚠️ 的），合成出来可能对不上。'));
@@ -3549,13 +3683,14 @@ Screens.merge = async (m) => {
     M.tracks.forEach((t, i) => {
       const wrong = p && t.meta && t.meta.projectId && t.meta.projectId !== p.id;
       const rec = t.meta && Array.isArray(t.meta.recorded) ? t.meta.recorded.length + '/' + t.meta.lineCount + ' 句' : '';
+      const odl = outdatedLines(t, p);
       trackBox.append(h('div', { class: 'trk' },
         h('div', null, h('div', { class: 'nm' }, h('span', { class: 'dot', style: { '--c': t.color } }), t.name, t.meta && t.meta.who ? h('span', { class: 'mute small' }, '（' + t.meta.who + '）') : null),
-          h('div', { class: 'sub' }, (wrong ? '⚠️ 不是这个任务的 · ' : '') + (rec ? '录了 ' + rec + ' · ' : '') + t.file)),
+          h('div', { class: 'sub' }, (wrong ? '⚠️ 不是这个任务的 · ' : '') + (odl ? '⚠️ 旧台词表，' + odl + ' 句对不上 · ' : '') + (rec ? '录了 ' + rec + ' · ' : '') + t.file)),
         slider('音量', 0, 2, 0.05, t.gain, x => Math.round(x * 100) + '%', x => { t.gain = x; if (player) player.update(); }),
         slider('对齐', -0.5, 0.5, 0.01, t.delay, x => x === 0 ? '不动' : (x > 0 ? '延后 ' : '提前 ') + Math.abs(x).toFixed(2) + ' 秒', (x, done) => { t.delay = x; if (done && player && !player.v.paused) player.reschedule(); }),
         h('div', { class: 'row', style: 'gap:4px' },
-          h('label', { class: 'small', style: 'display:flex;gap:4px;align-items:center;cursor:pointer' }, h('input', { type: 'checkbox', checked: t.mute, onchange: e => { t.mute = e.target.checked; if (player) player.update(); } }), '静音'),
+          h('label', { class: 'small', style: 'display:flex;gap:4px;align-items:center;cursor:pointer' }, h('input', { type: 'checkbox', checked: t.mute, onchange: e => { t.mute = e.target.checked; if (player) { player.update(); if (!player.v.paused) player.reschedule(); } } }), '静音'),
           h('button', { class: 'btn ghost xs danger', title: '移除', onclick: () => { M.tracks.splice(i, 1); drawTracks(); drawCheck(); drawExport(); if (player && !player.v.paused) player.reschedule(); } }, '✕'))));
     });
   }
@@ -3576,21 +3711,65 @@ Screens.merge = async (m) => {
     onFiles: fs => useVideo(fs[0], 'novoice', fs[0].name) });
   const origPick = dropZone({ accept: 'video/*,.mp4,.mov,.webm,.mkv,.m4v', icon: '＋', title: '选原视频', sub: '有原声的那个',
     onFiles: fs => useVideo(fs[0], 'orig', fs[0].name) });
+  // The page carries the background and the original voices: the picture then comes from the original
+  // video already in this browser, and nothing has to be chosen.
+  const canAuto = () => !!(p && p.mix && p.mix.bg && (S.embVideo || (p.video && p.video.src)));
+  const autoMsg = h('div', { class: 'small mute' });
+  const drawAutoMsg = () => {
+    const parts = [];
+    if (!S.embVideo && VDL.state === 'loading') parts.push('原片 ' + fmtSize(VDL.got) + (VDL.total ? ' / ' + fmtSize(VDL.total) : ''));
+    if (MIXA.state === 'loading') parts.push('背景音乐和原声 ' + fmtSize(MIXA.got) + (MIXA.total ? ' / ' + fmtSize(MIXA.total) : ''));
+    autoMsg.textContent = parts.length ? '正在下载：' + parts.join(' · ') : '';
+  };
+  MIXA.subs.add(drawAutoMsg); VDL.subs.add(drawAutoMsg);
+  onCleanup(() => { MIXA.subs.delete(drawAutoMsg); VDL.subs.delete(drawAutoMsg); });
+  function dropVideo() {
+    if (player) { player.destroy(); player = null; }
+    if (M.video && M.video.url) URL.revokeObjectURL(M.video.url);
+    M.video = null;
+  }
+  async function useAuto() {
+    M.noAuto = false;
+    if (!S.embVideo && p.video && p.video.src && !VDL.p) startVideoDownload(p);
+    drawVideo(); drawAutoMsg();
+    const a = await loadMixAssets(p);
+    if (!S.embVideo && VDL.p) { try { await VDL.p; } catch (e) { /* handled below */ } }
+    if (S.screen !== 'merge' || M.noAuto || M.video) return;
+    if (!a || !S.embVideo) {
+      M.noAuto = true;
+      toast('背景音乐或原片没下载下来，网络好一点再试，或者先选一个视频', 'warn', { ms: 8000 });
+      drawVideo();
+      return;
+    }
+    const r = await probeVideo(S.embVideo);
+    if (S.screen !== 'merge' || M.noAuto || M.video) return;
+    M.video = { blob: S.embVideo, url: URL.createObjectURL(S.embVideo), kind: 'auto', name: '原片', duration: (r && r.duration) || p.video.duration };
+    M.bgVol = 1;
+    drawVideo(); drawCheck(); buildPreview(); drawExport();
+  }
   function drawVideo() {
     videoBox_.innerHTML = '';
+    const other = () => { dropVideo(); M.noAuto = true; drawVideo(); drawCheck(); buildPreview(); drawExport(); };
+    if (M.video && M.video.kind === 'auto') {
+      videoBox_.append(tip('ok', h('b', null, '用原片的画面，配上去掉人声的背景音乐'), h('div', null, '不用另外选视频。没人配的句子会自动放原声。')),
+        h('div', { class: 'row' }, h('button', { class: 'btn sm ghost', onclick: other }, '改用别的视频')));
+      return;
+    }
     if (M.video) {
-      videoBox_.append(tip('ok', h('b', null, M.video.kind === 'novoice' ? '✅ 用的是消音版：' : '✅ 用的是原视频：'), h('div', null, (M.video.name || '') + ' · ' + fmtTime(M.video.duration, 0)),
-        M.video.kind === 'orig' ? h('div', null, '原视频里有原来的配音，所以背景声默认关掉了，成品里只有你们的声音、没有背景音乐。有消音版的话换成消音版更好。') : null),
-        h('div', { class: 'row' }, h('button', { class: 'btn sm', onclick: () => {
-          if (player) { player.destroy(); player = null; }
-          if (M.video && M.video.url) URL.revokeObjectURL(M.video.url);
-          M.video = null; drawVideo(); drawCheck(); buildPreview(); drawExport();
-        } }, '换一个')));
+      videoBox_.append(tip('ok', h('b', null, M.video.kind === 'novoice' ? '用的是消音版：' : '用的是原视频：'), h('div', null, (M.video.name || '') + ' · ' + fmtTime(M.video.duration, 0)),
+        M.video.kind === 'orig' ? h('div', null, '原视频里有原来的配音，所以背景声默认关掉了，成品里没有背景音乐。有消音版的话换成消音版更好。') : null),
+        h('div', { class: 'row' }, h('button', { class: 'btn sm', onclick: () => { dropVideo(); drawVideo(); drawCheck(); buildPreview(); drawExport(); } }, '换一个'),
+          canAuto() ? h('button', { class: 'btn sm', onclick: () => { dropVideo(); useAuto(); } }, '改回网站自带的') : null));
+      return;
+    }
+    if (canAuto() && !M.noAuto) {
+      videoBox_.append(h('div', null, '正在准备原片画面和背景音乐，第一次要下载一会儿…'), autoMsg);
       return;
     }
     videoBox_.append(
+      canAuto() ? h('div', { style: 'margin-bottom:12px' }, h('button', { class: 'btn primary', onclick: useAuto }, '用网站自带的画面和背景音乐（推荐）')) : null,
       h('div', { class: 'merge-grid' },
-        h('div', null, h('div', { class: 'lbl' }, '推荐：消音版'), nvDrop),
+        h('div', null, h('div', { class: 'lbl' }, canAuto() ? '或者：消音版视频' : '推荐：消音版'), nvDrop),
         h('div', null, h('div', { class: 'lbl' }, '没有消音版：用原视频（只保留画面）'),
           origBlob ? h('button', { class: 'btn', onclick: () => useVideo(origBlob, 'orig', (p && p.video && p.video.name) || '原视频') }, '用任务里的原视频') : origPick)),
       h('div', { class: 'small mute', style: 'margin-top:8px' }, '不选视频也行，下面可以只导出音频。'));
@@ -3618,9 +3797,12 @@ Screens.merge = async (m) => {
       h('button', { class: 'btn sm', onclick: () => seek(v, v.currentTime + 5) }, '5秒 ⟳')),
       tlp ? tlp.el : null,
       h('div', { class: 'merge-grid', style: 'margin-top:12px' },
-        slider('背景声音量', 0, 1, 0.05, Math.min(1, M.bgVol), x => Math.round(x * 100) + '%', x => { M.bgVol = x; player.update(); }),
-        slider('人声总音量', 0, 2, 0.05, M.master, x => Math.round(x * 100) + '%', x => { M.master = x; player.update(); }),
-        slider('人声整体对齐', -0.5, 0.5, 0.01, M.voiceDelay, x => x === 0 ? '不动' : (x > 0 ? '延后 ' : '提前 ') + Math.abs(x).toFixed(2) + ' 秒', (x, done) => { M.voiceDelay = x; if (done && !v.paused) player.reschedule(); })),
+        slider('背景音乐音量', 0, 1, 0.05, Math.min(1, M.bgVol), x => Math.round(x * 100) + '%', x => { M.bgVol = x; player.update(); }),
+        slider('大家的配音音量', 0, 2, 0.05, M.master, x => Math.round(x * 100) + '%', x => { M.master = x; player.update(); }),
+        slider('配音整体对齐', -0.5, 0.5, 0.01, M.voiceDelay, x => x === 0 ? '不动' : (x > 0 ? '延后 ' : '提前 ') + Math.abs(x).toFixed(2) + ' 秒', (x, done) => { M.voiceDelay = x; if (done && !v.paused) player.reschedule(); }),
+        MIXA.vox ? slider('原声音量（没人配的地方）', 0, 1.5, 0.05, M.fillVol, x => Math.round(x * 100) + '%', x => { M.fillVol = x; player.update(); }) : null),
+      MIXA.vox ? h('label', { class: 'row small', style: 'margin-top:10px;gap:6px;cursor:pointer' },
+        h('input', { type: 'checkbox', checked: M.fillOn, onchange: e => { M.fillOn = e.target.checked; player.update(); drawCheck(); } }), '没人配的地方放原声（组员没录的句子、没交的角色、小黄人唱歌这些）') : null,
       h('div', { class: 'small mute', style: 'margin-top:6px' }, '听着整体都晚了，就往「提前」拖；某一个人对不上，调上面那个人自己的「对齐」。')]);
   }
 
@@ -3638,11 +3820,11 @@ Screens.merge = async (m) => {
       h('div', { class: 'row' },
         h('button', { class: 'btn primary big', disabled: !can || !M.video || !canVideo, onclick: exportVideo }, '导出成品视频'),
         h('button', { class: 'btn big', disabled: !can, onclick: () => exportAudio(true) }, '导出混好的音频 (WAV)'),
-        h('button', { class: 'btn', disabled: !can, onclick: () => exportAudio(false) }, '只导出人声')),
+        h('button', { class: 'btn', disabled: !can, onclick: () => exportAudio(false) }, '只导出人声（没有背景音乐）')),
       M.video && canVideo ? h('label', { class: 'row small', style: 'margin-top:10px;gap:6px;cursor:pointer' }, monCk, '导出视频时同时放出声音（可以边导出边检查）') : null,
       !M.video ? h('div', { class: 'small mute', style: 'margin-top:8px' }, '要导出视频，先在第 ② 步选视频。') : null,
       M.video && !canVideo ? tip('warn', '这个浏览器不支持导出视频。换成 Chrome 或 Edge，或者先导出音频，用剪映把音频和视频合在一起。') : null,
-      tip('', h('b', null, '也可以用剪映合成：'), h('div', null, '把消音版视频拖进剪映，再把每个人的 .wav 文件拖到下面的音频轨道上，全部对齐到最开头（0 秒），就是成品。每个人的文件本来就是从 0 秒开始、和视频一样长的。'))]);
+      tip('', h('b', null, '也可以用剪映合成：'), h('div', null, '点「导出混好的音频」，在剪映里放原视频、把原视频的声音关掉，再把这条音频拖到下面，对齐到最开头（0 秒），就是成品。'))]);
   }
   async function exportAudio(withBg) {
     const dur = mergeDuration(M, p);
@@ -3650,7 +3832,8 @@ Screens.merge = async (m) => {
     const pm = progressModal(withBg ? '正在混音…' : '正在导出人声…');
     try {
       let bgBuffer = null, bgDelay = 0;
-      if (withBg && M.video && M.bgVol > 0) {
+      if (withBg && M.video && M.video.kind === 'auto' && MIXA.bg) { bgBuffer = MIXA.bg; bgDelay = MIXA.bgDelay; }
+      else if (withBg && M.video && M.bgVol > 0) {
         pm.set(0.2, '正在读取视频里的背景声…');
         try {
           const ab = await M.video.blob.arrayBuffer();
@@ -3659,7 +3842,7 @@ Screens.merge = async (m) => {
         } catch (e) { toast('读不出视频里的背景声，这次只导出了人声', 'warn', { ms: 6000 }); }
       }
       pm.set(0.5, '正在混音…');
-      const out = await renderMix({ duration: dur, sr: 48000, tracks: voiceTracks(M), bgBuffer, bgGain: M.bgVol, bgDelay });
+      const out = await renderMix({ duration: dur, sr: 48000, tracks: mixTracks(M), bgBuffer, bgGain: M.bgVol, bgDelay });
       pm.set(0.9, '正在保存…');
       const blob = encodeWav([out.getChannelData(0), out.getChannelData(1)], 48000, { app: 'dub-studio', kind: withBg ? 'mix' : 'voices', projectTitle: p ? p.title : '', roles: M.tracks.map(t => t.name) });
       const title = p ? safeName(p.title) : '配音';
@@ -3687,20 +3870,27 @@ Screens.merge = async (m) => {
     let v = null, url = null, nodes = [], rec = null, cs = null;
     try {
       pm.set(0.01, '先把大家的声音混在一起…');
-      const voices = await renderMix({ duration: dur, sr: ctx.sampleRate, tracks: voiceTracks(M) });
+      // 'auto': the background is mixed in here, and the picture's own sound (with the original voices) stays off
+      const auto = M.video.kind === 'auto' && !!MIXA.bg;
+      const voices = await renderMix({ duration: dur, sr: ctx.sampleRate, tracks: mixTracks(M), bgBuffer: auto ? MIXA.bg : null, bgGain: M.bgVol, bgDelay: auto ? MIXA.bgDelay : 0 });
       url = URL.createObjectURL(M.video.blob);
       v = h('video', { src: url, preload: 'auto', style: 'width:100%;border-radius:10px;background:#000;margin-top:8px;max-height:40vh' });
       v.playsInline = true;
       pm.extra.append(v);
       await new Promise(r => { if (v.readyState >= 1) r(); else { v.addEventListener('loadedmetadata', r, { once: true }); v.addEventListener('error', r, { once: true }); setTimeout(r, 8000); } });
       await seek(v, 0);
-      const elSrc = ctx.createMediaElementSource(v);
       const dest = ctx.createMediaStreamDestination();
-      const bgG = ctx.createGain(); bgG.gain.value = M.bgVol;
       const mon = ctx.createGain(); mon.gain.value = M.monitor ? 0.9 : 0;
-      elSrc.connect(bgG); bgG.connect(dest); bgG.connect(mon); mon.connect(ctx.destination);
+      mon.connect(ctx.destination);
       const vs = ctx.createBufferSource(); vs.buffer = voices; vs.connect(dest); vs.connect(mon);
-      nodes = [elSrc, bgG, mon, vs, dest];
+      nodes = [mon, vs, dest];
+      if (auto) v.muted = true;
+      else {
+        const elSrc = ctx.createMediaElementSource(v);
+        const bgG = ctx.createGain(); bgG.gain.value = M.bgVol;
+        elSrc.connect(bgG); bgG.connect(dest); bgG.connect(mon);
+        nodes.push(elSrc, bgG);
+      }
       cs = v.captureStream ? v.captureStream() : (v.mozCaptureStream ? v.mozCaptureStream() : null);
       if (!cs) throw new Error('这个浏览器拿不到视频画面，换 Chrome 或 Edge 试试');
       let vt = cs.getVideoTracks()[0];
@@ -3754,11 +3944,19 @@ Screens.merge = async (m) => {
   }
 
   drawTracks(); drawCheck(); drawVideo(); buildPreview(); drawExport();
+  if (p && p.mix) {
+    if (canAuto() && !M.noAuto && !M.video) useAuto();
+    else loadMixAssets(p).then(() => {
+      if (S.screen !== 'merge') return;
+      drawCheck();
+      if (!player || player.v.paused) buildPreview(); else player.reschedule();
+    });
+  }
   m.append(
     h('h2', null, '合成成品'),
-    h('p', { class: 'lead' }, '只要一个人做：把五个人导出的 .wav 文件放进来，选好视频，导出。'),
+    h('p', { class: 'lead' }, '只要一个人做：把大家导出的 .wav 文件放进来，点导出。没人配的句子会放原声。'),
     h('div', { class: 'card' }, h('h3', null, '① 放入大家的录音'), drop, checkBox, trackBox),
-    h('div', { class: 'card' }, h('h3', null, '② 成品用哪个视频'), videoBox_),
+    h('div', { class: 'card' }, h('h3', null, '② 画面和背景音乐'), videoBox_),
     h('div', { class: 'card' }, h('h3', null, '③ 预览、调音量'), previewBox),
     h('div', { class: 'card' }, h('h3', null, '④ 导出'), exportBox),
     wizNav({ back: () => goHome() }));
@@ -3881,7 +4079,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 });
 </script>
-<script type="application/json" id="project-data" data-keep="">{"app":"dub-studio","v":1,"id":"dm3-luau-1","title":"神偷奶爸3 · 夏威夷晚餐","roles":[{"id":"gru","name":"Gru","alias":"格鲁","who":"","color":"#475569"},{"id":"lucy","name":"Lucy","alias":"露西","who":"","color":"#0d9488"},{"id":"margo","name":"Margo","alias":"玛戈","who":"","color":"#b45309"},{"id":"edith","name":"Edith","alias":"伊迪丝","who":"","color":"#db2777"},{"id":"agnes","name":"Agnes","alias":"阿格尼丝","who":"","color":"#7c3aed"}],"lines":[{"id":"l01","role":"gru","start":4.78,"end":6.66,"text":"Honey, you didn't have to do that."},{"id":"l02","role":"gru","start":6.7,"end":8.3,"text":"I know how much you love your job."},{"id":"l03","role":"lucy","start":8.55,"end":10.7,"text":"Well, I love other things more."},{"id":"l04","role":"lucy","start":13.45,"end":15.65,"text":"You know, we're going to have to tell the girls."},{"id":"l05","role":"lucy","start":16.15,"end":17,"text":"Can you do it?"},{"id":"l06","role":"lucy","start":18,"end":20.48,"text":"The whole Mom thing is still kind of new to me."},{"id":"l07","role":"gru","start":20.78,"end":21.6,"text":"Oh, sure."},{"id":"l35","role":"gru","start":37.45,"end":38.15,"text":"Hello?"},{"id":"l08","role":"margo","start":48.9,"end":51.3,"text":"Aloha!"},{"id":"l10","role":"agnes","start":48.9,"end":51.3,"text":"Aloha!"},{"id":"l11","role":"gru","start":52.75,"end":55,"text":"This is unexpected."},{"id":"l12","role":"margo","start":55.75,"end":58.36,"text":"Well, you never got to go on a honeymoon, so…"},{"id":"l13","role":"edith","start":58.38,"end":59.36,"text":"We made you dinner!"},{"id":"l14","role":"agnes","start":59.55,"end":60.5,"text":"It's a luau!"},{"id":"l15","role":"agnes","start":60.75,"end":63.4,"text":"We got pineapples and coconuts and lukuleles!"},{"id":"l16","role":"agnes","start":79.55,"end":83.45,"text":"The soup of the day, madame and monsieur."},{"id":"l17","role":"agnes","start":83.85,"end":85.45,"text":"The gummy bears were my idea."},{"id":"l18","role":"gru","start":90.1,"end":94.4,"text":"Mmm! Looks too good to even eat! Am I right?"},{"id":"l19","role":"agnes","start":95.45,"end":97.1,"text":"But I made it for you."},{"id":"l20","role":"gru","start":102.05,"end":108.5,"text":"Good soup! I love the combination of gummy bears and meat!"},{"id":"l21","role":"lucy","start":114.45,"end":118.05,"text":"I'm gonna hold it in my mouth, because it's so good I don't want to swallow it."},{"id":"l22","role":"margo","start":118.6,"end":119.62,"text":"So, how was work?"},{"id":"l23","role":"edith","start":120.02,"end":123.05,"text":"Ooh, did you take that guy down? Did anything explode?"},{"id":"l24","role":"gru","start":123.62,"end":127.95,"text":"Well, actually, today Lucy and I…"},{"id":"l25","role":"gru","start":128,"end":132.42,"text":"…were invited to not work at the AVL anymore."},{"id":"l26","role":"margo","start":137,"end":138.48,"text":"You got fired?"},{"id":"l27","role":"gru","start":138.6,"end":143.05,"text":"Oh no! No, no, no, no… Yes."},{"id":"l28","role":"lucy","start":144.35,"end":148.38,"text":"But don't worry. I'm sure we'll get new jobs real soon."},{"id":"l29","role":"lucy","start":149,"end":150.22,"text":"Even better ones."},{"id":"l30","role":"edith","start":150.85,"end":153.9,"text":"What's better than being super-cool secret agents?"},{"id":"l31","role":"agnes","start":155.7,"end":157.9,"text":"Oh, I know! You could gamble online!"},{"id":"l32","role":"agnes","start":158.18,"end":159.78,"text":"That's what Katie's dad does!"},{"id":"l33","role":"gru","start":160.2,"end":164.52,"text":"Okay, we will definitely look into that. That's a good suggestion."},{"id":"l34","role":"gru","start":164.56,"end":168.3,"text":"And let's not go over to Katie's house anymore."}],"video":{"name":"原片.mp4","size":11542219,"mime":"video/mp4","duration":172.64,"w":853,"h":480,"audio":true,"embedded":false,"src":"video-1.mp4"}}</script>
+<script type="application/json" id="project-data" data-keep="">{"app":"dub-studio","v":1,"id":"dm3-luau-1","title":"神偷奶爸3 · 夏威夷晚餐","roles":[{"id":"gru","name":"Gru","alias":"格鲁","who":"","color":"#475569"},{"id":"lucy","name":"Lucy","alias":"露西","who":"","color":"#0d9488"},{"id":"margo","name":"Margo","alias":"玛戈","who":"","color":"#b45309"},{"id":"edith","name":"Edith","alias":"伊迪丝","who":"","color":"#db2777"},{"id":"agnes","name":"Agnes","alias":"阿格尼丝","who":"","color":"#7c3aed"}],"lines":[{"id":"l01","role":"gru","start":4.78,"end":6.66,"text":"Honey, you didn't have to do that."},{"id":"l02","role":"gru","start":6.7,"end":8.3,"text":"I know how much you love your job."},{"id":"l03","role":"lucy","start":8.55,"end":10.7,"text":"Well, I love other things more."},{"id":"l04","role":"lucy","start":13.45,"end":15.65,"text":"You know, we're going to have to tell the girls."},{"id":"l05","role":"lucy","start":16.15,"end":17,"text":"Can you do it?"},{"id":"l06","role":"lucy","start":18,"end":20.48,"text":"The whole Mom thing is still kind of new to me."},{"id":"l07","role":"gru","start":20.78,"end":21.6,"text":"Oh, sure."},{"id":"l35","role":"gru","start":37.45,"end":38.15,"text":"Hello?"},{"id":"l08","role":"margo","start":48.9,"end":51.3,"text":"Aloha!"},{"id":"l10","role":"agnes","start":48.9,"end":51.3,"text":"Aloha!"},{"id":"l11","role":"gru","start":52.75,"end":55,"text":"This is unexpected."},{"id":"l12","role":"margo","start":55.75,"end":58.36,"text":"Well, you never got to go on a honeymoon, so…"},{"id":"l13","role":"edith","start":58.38,"end":59.36,"text":"We made you dinner!"},{"id":"l14","role":"agnes","start":59.55,"end":60.5,"text":"It's a luau!"},{"id":"l15","role":"agnes","start":60.75,"end":63.4,"text":"We got pineapples and coconuts and lukuleles!"},{"id":"l16","role":"agnes","start":79.55,"end":83.45,"text":"The soup of the day, madame and monsieur."},{"id":"l17","role":"agnes","start":83.85,"end":85.45,"text":"The gummy bears were my idea."},{"id":"l18","role":"gru","start":90.1,"end":94.4,"text":"Mmm! Looks too good to even eat! Am I right?"},{"id":"l19","role":"agnes","start":95.45,"end":97.1,"text":"But I made it for you."},{"id":"l20","role":"gru","start":102.05,"end":108.5,"text":"Good soup! I love the combination of gummy bears and meat!"},{"id":"l21","role":"lucy","start":114.45,"end":118.05,"text":"I'm gonna hold it in my mouth, because it's so good I don't want to swallow it."},{"id":"l22","role":"margo","start":118.6,"end":119.62,"text":"So, how was work?"},{"id":"l23","role":"edith","start":120.02,"end":123.05,"text":"Ooh, did you take that guy down? Did anything explode?"},{"id":"l24","role":"gru","start":123.62,"end":127.95,"text":"Well, actually, today Lucy and I…"},{"id":"l25","role":"gru","start":128,"end":132.42,"text":"…were invited to not work at the AVL anymore."},{"id":"l26","role":"margo","start":137,"end":138.48,"text":"You got fired?"},{"id":"l27","role":"gru","start":138.6,"end":143.05,"text":"Oh no! No, no, no, no… Yes."},{"id":"l28","role":"lucy","start":144.35,"end":148.38,"text":"But don't worry. I'm sure we'll get new jobs real soon."},{"id":"l29","role":"lucy","start":149,"end":150.22,"text":"Even better ones."},{"id":"l30","role":"edith","start":150.85,"end":153.9,"text":"What's better than being super-cool secret agents?"},{"id":"l31","role":"agnes","start":155.7,"end":157.9,"text":"Oh, I know! You could gamble online!"},{"id":"l32","role":"agnes","start":158.18,"end":159.78,"text":"That's what Katie's dad does!"},{"id":"l33","role":"gru","start":160.2,"end":164.52,"text":"Okay, we will definitely look into that. That's a good suggestion."},{"id":"l34","role":"gru","start":164.56,"end":168.3,"text":"And let's not go over to Katie's house anymore."}],"video":{"name":"原片.mp4","size":11542219,"mime":"video/mp4","duration":172.64,"w":853,"h":480,"audio":true,"embedded":false,"src":"video-1.mp4"},"mix":{"bg":"bg-1.m4a","bgSize":2857856,"vox":"vox-1.m4a","voxSize":2128286}}</script>
 <script type="text/plain" id="video-data" data-keep=""></script>
 
 
